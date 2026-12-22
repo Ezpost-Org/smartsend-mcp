@@ -4,7 +4,7 @@ An [MCP](https://modelcontextprotocol.io) server for the
 [SmartSend](https://smartsend.co.il) REST API. Connect it to Claude (or any
 MCP client) and let a model operate your SmartSend workspace: look up and
 search customers, manage tags, lists and custom fields, send and schedule
-WhatsApp template messages, trigger bots, and more — 34 tools in total.
+WhatsApp template messages, trigger bots, and more — 47 tools in total.
 
 One API key = one organization. Every tool is scoped by the key; there is no
 way to reach another organization's data.
@@ -107,9 +107,19 @@ Meta's reason)
 
 **Blacklist** — `add_to_blacklist`, `remove_from_blacklist`
 
+**Flows** — `list_flows`, `get_flow`, `describe_flow_steps` (every trigger
+and step type with its parameters and exits), `validate_flow` (dry run),
+`create_flow` and `duplicate_flow` (always created off), `update_flow` (name,
+trigger, step parameters or the whole step graph), `set_flow_active` (on/off,
+or swap an edited copy in for its original with `replaceFlowId`),
+`list_flow_versions`, `restore_flow_version`, `delete_flow` (off flows only),
+`list_flow_runs`, `get_flow_run`
+
 `send_text`, `send_template`, `send_flow` and `send_push` are annotated
 `destructiveHint: true` — they immediately reach a real person's device, so
-MCP clients that honor the hint will ask before running them.
+MCP clients that honor the hint will ask before running them. So are the flow
+tools that change what a live flow does: `update_flow`, `set_flow_active`,
+`restore_flow_version` and `delete_flow`.
 
 ## Notes
 
@@ -120,6 +130,14 @@ MCP clients that honor the hint will ask before running them.
   over MCP.
 - API errors are returned verbatim (e.g. `template not found: welcome`), so
   the model can usually correct itself.
+- Flow writes need the `revision` that `get_flow` returned; if someone changed
+  the flow since, the call fails and the model reads it again. The server
+  validates every save the way the SmartSend flow builder does.
+- A change to the steps or trigger of a flow that is ON is refused until the
+  call says `allowLiveEdit: true`. The refusal tells the model to warn its user
+  first and names the safer path: `duplicate_flow`, edit the copy, then
+  `set_flow_active` on the copy with `replaceFlowId`.
+- The flow tools need a generated `ss_live_` key.
 
 ## Development
 

@@ -4,8 +4,11 @@
 //
 // Sending is this product's purpose - the API exists to message customers.
 // Tools that put a message on a real person's phone are marked destructive
-// so MCP clients can ask before running them; everything else is tagged
-// read-only or left as a plain write.
+// so MCP clients can ask before running them, and so are the flow tools that
+// change what a live flow says to customers, turn a flow on or off, restore
+// an older version or delete one. Everything else is tagged read-only or left
+// as a plain write. validate_flow is a POST but read-only: a dry run that
+// saves nothing.
 //
 // Deliberately not exposed:
 //   - /messages/send-template-base64 and /uploads/sign - multipart file
@@ -25,7 +28,7 @@ export type ToolDefinition = {
   title: string;
   description: string;
   readOnly: boolean;
-  /** True when the tool immediately reaches a real person's device. */
+  /** True when the tool immediately reaches a real person's device, or changes what a live flow does. */
   destructive: boolean;
   inputSchema: z.ZodObject<z.ZodRawShape>;
   /** Builds the HTTP call from already-validated input. */
@@ -175,6 +178,240 @@ function buildTemplateComponents(input: ToolInput): unknown[] {
   return components;
 }
 
+// --- flows -----------------------------------------------------------------
+// Flow management over the API's /flows routes. A flow is stored the way
+// the SmartSend flow builder saves it (steps = nodes, connections = edges),
+// so an agent and a person edit the same thing. Writes take the revision
+// get_flow returned and are validated by the server exactly like a save in
+// the builder.
+
+const flowId = z.string().min(1).describe('Flow id from list_flows.');
+const path = (id: unknown): string => encodeURIComponent(String(id));
+
+const flowTrigger = z
+  .object({
+    type: z
+      .enum([
+        'keyword', 'firstMessage', 'conversationReopened', 'anyMessage', 'outsideBusinessHours', 'inactivity',
+        'tagAdded', 'tagRemoved', 'conversationClosed', 'messageError', 'livechat', 'nutrical', 'webhook', 'schedule',
+        'companyRegistered', 'trialStarted', 'firstPlanPaid', 'planCancelled', 'paymentFailed', 'contactsUsage90',
+        'contactsLimitReached', 'contactsGraceEnded', 'messagesUsage90', 'messagesLimitReached', 'messagesGraceEnded',
+      ])
+      .describe('What starts the flow; describe_flow_steps explains each type.'),
+    keywords: z.array(z.string()).optional().describe('keyword: at least one keyword.'),
+    matchType: z.enum(['contains', 'equals', 'startsWith']).optional().describe('keyword: how the message is compared (default contains).'),
+    inactivity: z
+      .object({ value: z.number().int(), unit: z.enum(['hours', 'days']) })
+      .optional()
+      .describe('inactivity: 1-36 hours or 1-30 days without a message.'),
+    tag: z
+      .union([z.object({ match: z.literal('any') }), z.object({ match: z.literal('specific'), tagId: z.string().min(1) })])
+      .optional()
+      .describe('tagAdded / tagRemoved: any tag, or one tag id from list_tags.'),
+  })
+  .describe('The trigger. Written into the flow\'s trigger step; the rest of that step stays as it is.');
+
+const flowNodes = z
+  .array(z.record(z.string(), z.unknown()))
+  .describe('Every step: {id, type, position?, data:{...parameters}} as get_flow returns them. Steps you leave out are removed; a step with no position is placed under the step that leads to it.');
+const flowEdges = z
+  .array(z.record(z.string(), z.unknown()))
+  .describe('Every connection: {source, target, sourceHandle?}. sourceHandle names the exit (a button id, "yes"/"no", "timeout"...); leave it out for the plain exit.');
+const stepUpdates = z
+  .array(
+    z.object({
+      stepId: z.string().min(1).describe('The step\'s id (get_flow).'),
+      set: z.record(z.string(), z.unknown()).optional().describe('Parameters to set in the step\'s data; null removes one.'),
+      unset: z.array(z.string()).optional().describe('Parameter names to remove.'),
+    }),
+  )
+  .describe('Changes to existing steps\' parameters, merged into each step\'s data. Cannot add, remove or reconnect steps (send nodes + edges for that).');
+
+const flowTools: ToolDefinition[] = [
+  {
+    name: 'list_flows',
+    title: 'List flows',
+    description:
+      'List the organization\'s flows (chat bots): id, name, on/off, trigger, number of steps, total runs and the current revision. Start here to find a flow; get_flow reads one in full.',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({}),
+    call: () => ({ method: 'GET', path: '/flows' }),
+  },
+  {
+    name: 'get_flow',
+    title: 'Read a flow',
+    description:
+      'Read one flow in full: its trigger, every step (nodes) with its parameters, every connection (edges), whether it is ON, how many customers are in the middle of it right now (activeSessions), what uses it (usedBy), and its revision. Every change needs the revision from here. describe_flow_steps explains the step types and their parameters.',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({ flowId }),
+    call: (input) => ({ method: 'GET', path: `/flows/${path(input.flowId)}` }),
+  },
+  {
+    name: 'describe_flow_steps',
+    title: 'Describe flow triggers and steps',
+    description:
+      'The catalog of what a flow can contain: every trigger type and step type, the parameters each one takes (names exactly as stored in a step\'s data), its exits (the sourceHandle values a connection may use), the rules the server checks, and which ones this organization can use. Read it before building or changing steps.',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({}),
+    call: () => ({ method: 'GET', path: '/flows/catalog' }),
+  },
+  {
+    name: 'validate_flow',
+    title: 'Check a flow without saving',
+    description:
+      'Dry run: runs the same checks a save does and saves nothing. With flowId it checks that flow with the given changes applied (same fields as update_flow); without flowId it checks a new flow (trigger + nodes + edges). Returns valid, errors (each with stepId, code and message; any error blocks a save or turning the flow on) and warnings (for example a trigger that overlaps another active flow).',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({
+      flowId: flowId.optional(),
+      name: z.string().min(1).max(120).optional(),
+      trigger: flowTrigger.optional(),
+      stepUpdates: stepUpdates.optional(),
+      nodes: flowNodes.optional(),
+      edges: flowEdges.optional(),
+    }),
+    call: (input) => ({ method: 'POST', path: '/flows/validate', body: body(input) }),
+  },
+  {
+    name: 'create_flow',
+    title: 'Create a flow',
+    description:
+      'Create a new flow. It is always created OFF; set_flow_active turns it on. Give a trigger and the steps (nodes) and connections (edges); the trigger step is added for you when nodes has none. The server validates it like the flow builder does and refuses it with the full list of problems. Template steps get the template\'s name, body and buttons filled in from templateId.',
+    readOnly: false,
+    destructive: false,
+    inputSchema: z.object({
+      name: z.string().min(1).max(120),
+      description: z.string().max(1000).optional(),
+      trigger: flowTrigger.optional(),
+      nodes: flowNodes.optional(),
+      edges: flowEdges.optional(),
+    }),
+    call: (input) => ({ method: 'POST', path: '/flows', body: body(input) }),
+  },
+  {
+    name: 'duplicate_flow',
+    title: 'Duplicate a flow (off)',
+    description:
+      'Copy a flow as a new flow that is OFF (default name "Copy of <name>"). The safe way to change a live flow: duplicate it, edit the copy with update_flow, then set_flow_active on the copy with replaceFlowId = the original, which turns the copy on and the original off in one step. Not for a flow that live chat, a pending campaign or another active flow starts by its id (get_flow usedBy): those would stay on the original, so the swap is refused. Problems that would keep the copy from turning on come back as warnings.',
+    readOnly: false,
+    destructive: false,
+    inputSchema: z.object({ flowId, name: z.string().min(1).max(120).optional() }),
+    call: (input) => ({ method: 'POST', path: `/flows/${path(input.flowId)}/duplicate`, body: input.name === undefined ? {} : { name: input.name } }),
+  },
+  {
+    name: 'update_flow',
+    title: 'Edit a flow',
+    description:
+      'Change a flow: its name, description, trigger, step parameters (stepUpdates), or the whole step graph (nodes + edges together, for adding, removing or reconnecting steps). revision (from get_flow) is required: if someone changed the flow since, the call fails and you read it again. The result is validated like a save in the flow builder; nothing is saved when there is an error. The previous version is kept (list_flow_versions / restore_flow_version). IMPORTANT: if the flow is ON, a change to its steps or trigger applies to live customers at once, so the server refuses it until you repeat the call with allowLiveEdit: true. Tell your user that the flow is live before doing so, or take the safer path: duplicate_flow, edit the copy, set_flow_active with replaceFlowId (the refusal says when a copy cannot replace the flow). Problems the flow already had before your change come back as warnings and do not block it.',
+    readOnly: false,
+    destructive: true,
+    inputSchema: z.object({
+      flowId,
+      revision: z.string().min(1).describe('The revision get_flow (or your last change) returned.'),
+      name: z.string().min(1).max(120).optional(),
+      description: z.string().max(1000).optional(),
+      trigger: flowTrigger.optional(),
+      stepUpdates: stepUpdates.optional(),
+      nodes: flowNodes.optional(),
+      edges: flowEdges.optional(),
+      allowLiveEdit: z
+        .boolean()
+        .optional()
+        .describe('Only after telling your user: lets the change apply to a flow that is ON.'),
+    }),
+    call: (input) => {
+      const { flowId: id, ...rest } = input;
+      return { method: 'PATCH', path: `/flows/${path(id)}`, body: body(rest) };
+    },
+  },
+  {
+    name: 'set_flow_active',
+    title: 'Turn a flow on or off',
+    description:
+      'Turn a flow ON (it starts answering customers on its trigger) or OFF (it stops, and customers in the middle of it are let go). Turning on validates the flow first and refuses it when it has errors. replaceFlowId (with active: true) turns that other flow off in the same step: use it to swap an edited copy in for its original. The answer lists warnings, such as another active flow with the same trigger, or what still points at a flow you turned off.',
+    readOnly: false,
+    destructive: true,
+    inputSchema: z.object({
+      flowId,
+      active: z.boolean(),
+      replaceFlowId: z.string().min(1).optional().describe('With active: true, the flow to turn off at the same time (usually the original of a copy).'),
+    }),
+    call: (input) => {
+      const { flowId: id, ...rest } = input;
+      return { method: 'POST', path: `/flows/${path(id)}/active`, body: body(rest) };
+    },
+  },
+  {
+    name: 'list_flow_versions',
+    title: 'List a flow\'s versions',
+    description:
+      'The kept earlier versions of a flow, newest first (up to 50): when, who replaced it (a user in the flow builder or an API key) and why (update, restore, delete). Works for a deleted flow too.',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({ flowId, limit: z.number().int().min(1).max(50).optional() }),
+    call: (input) => ({ method: 'GET', path: `/flows/${path(input.flowId)}/versions${query({ limit: input.limit })}` }),
+  },
+  {
+    name: 'restore_flow_version',
+    title: 'Restore a flow version',
+    description:
+      'Put a kept version back. For an existing flow this is a save like update_flow: revision is required, the current state is kept as a version first, and if the flow is ON the server needs allowLiveEdit: true (tell your user first). A deleted flow comes back as a new flow that is OFF.',
+    readOnly: false,
+    destructive: true,
+    inputSchema: z.object({
+      flowId,
+      versionId: z.string().min(1).describe('Version id from list_flow_versions.'),
+      revision: z.string().min(1).optional().describe('Required when the flow still exists.'),
+      allowLiveEdit: z.boolean().optional(),
+    }),
+    call: (input) => {
+      const { flowId: id, versionId, ...rest } = input;
+      return { method: 'POST', path: `/flows/${path(id)}/versions/${path(versionId)}/restore`, body: body(rest) };
+    },
+  },
+  {
+    name: 'delete_flow',
+    title: 'Delete a flow',
+    description:
+      'Delete a flow that is OFF. Refused while another active flow hands customers to it, a pending campaign runs it, or the website live chat starts it. Its last state is kept: restore_flow_version can bring it back (as a new flow, off). Prefer set_flow_active with active: false when unsure.',
+    readOnly: false,
+    destructive: true,
+    inputSchema: z.object({ flowId }),
+    call: (input) => ({ method: 'DELETE', path: `/flows/${path(input.flowId)}` }),
+  },
+  {
+    name: 'list_flow_runs',
+    title: 'List a flow\'s runs',
+    description:
+      'Recent runs of a flow, newest first: when, status (running, completed, error, timeout), what started it, the contact, and the error if any. Use it to check that a flow works; get_flow_run shows one run step by step.',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({
+      flowId,
+      status: z.enum(['running', 'completed', 'error', 'timeout']).optional(),
+      source: z.string().optional().describe('What started the run: keyword, campaign, manual, api, runFlow, inactivity...'),
+      page: z.number().int().positive().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }),
+    call: (input) => {
+      const { flowId: id, ...rest } = input;
+      return { method: 'GET', path: `/flows/${path(id)}/runs${query(rest)}` };
+    },
+  },
+  {
+    name: 'get_flow_run',
+    title: 'Read one run',
+    description: 'One run of a flow, step by step: each step\'s status, what it did (output), the exit it took and any error.',
+    readOnly: true,
+    destructive: false,
+    inputSchema: z.object({ flowId, runId: z.string().min(1).describe('Run id from list_flow_runs.') }),
+    call: (input) => ({ method: 'GET', path: `/flows/${path(input.flowId)}/runs/${path(input.runId)}` }),
+  },
+];
+
 export const tools: ToolDefinition[] = [
   // ----------------------------------------------------------------- reads
   {
@@ -210,7 +447,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'list_bots',
     title: 'List bots',
-    description: 'List the organization\'s chat bots (id + name). Bot ids are what send_flow expects.',
+    description: 'List the organization\'s chat bots (flows) by id + name. Bot ids are what send_flow expects; list_flows also shows on/off, trigger and revision.',
     readOnly: true,
     destructive: false,
     inputSchema: z.object({}),
@@ -755,4 +992,6 @@ export const tools: ToolDefinition[] = [
     inputSchema: z.object({ phone }),
     call: (input) => ({ method: 'POST', path: '/blacklist/remove', body: body(input) }),
   },
+  // ------------------------------------------------------------------ flows
+  ...flowTools,
 ];

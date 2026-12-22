@@ -26,21 +26,23 @@ describe('tool definitions', () => {
     }
   });
 
-  it('read tools are GET and marked readOnly; no read is destructive', () => {
+  it('read tools are GET and marked readOnly (validate_flow is a POST dry run); no read is destructive', () => {
     for (const def of tools) {
-      const { method } = def.call({ phone: '972501234567', templateName: 't', botId: 'b' });
+      const { method } = def.call({ phone: '972501234567', templateName: 't', botId: 'b', flowId: 'f', runId: 'r', versionId: 'v' });
       if (def.readOnly) {
-        expect(method).toBe('GET');
+        expect(method).toBe(def.name === 'validate_flow' ? 'POST' : 'GET');
         expect(def.destructive).toBe(false);
       } else {
-        expect(method).toBe('POST');
+        expect(['POST', 'PATCH', 'DELETE']).toContain(method);
       }
     }
   });
 
-  it('exactly the immediate sends are destructive', () => {
+  it('exactly the immediate sends and the live-flow changes are destructive', () => {
     const destructive = tools.filter((def) => def.destructive).map((def) => def.name);
-    expect(destructive.sort()).toEqual(['send_flow', 'send_push', 'send_template', 'send_text']);
+    expect(destructive.sort()).toEqual([
+      'delete_flow', 'restore_flow_version', 'send_flow', 'send_push', 'send_template', 'send_text', 'set_flow_active', 'update_flow',
+    ]);
   });
 });
 
@@ -132,8 +134,8 @@ describe('wire mapping', () => {
   });
 });
 
-// create_template builds Meta components the way the SmartSend template builder does
-// in the web app: lower-case component types,
+// create_template builds Meta components the way the SmartSend builder does
+// (apps/web create-template/adapters/custom.tsx): lower-case component types,
 // upper-case button types, examples in body_text / header_text.
 describe('create_template', () => {
   const create = tool('create_template');
@@ -228,5 +230,70 @@ describe('get_template_status', () => {
       method: 'GET',
       path: '/templates/status?name=order_ready',
     });
+  });
+});
+
+describe('flow tools (API /flows)', () => {
+  it('reads map onto GET routes with the id encoded', () => {
+    expect(tool('list_flows').call({})).toEqual({ method: 'GET', path: '/flows' });
+    expect(tool('describe_flow_steps').call({})).toEqual({ method: 'GET', path: '/flows/catalog' });
+    expect(tool('get_flow').call(tool('get_flow').inputSchema.parse({ flowId: 'a/b' }))).toEqual({ method: 'GET', path: '/flows/a%2Fb' });
+    expect(tool('list_flow_versions').call(tool('list_flow_versions').inputSchema.parse({ flowId: 'f1', limit: 5 }))).toEqual({
+      method: 'GET', path: '/flows/f1/versions?limit=5',
+    });
+    expect(tool('list_flow_runs').call(tool('list_flow_runs').inputSchema.parse({ flowId: 'f1', status: 'error', limit: 10 }))).toEqual({
+      method: 'GET', path: '/flows/f1/runs?status=error&limit=10',
+    });
+    expect(tool('get_flow_run').call({ flowId: 'f1', runId: 'r1' })).toEqual({ method: 'GET', path: '/flows/f1/runs/r1' });
+  });
+
+  it('update_flow sends PATCH with the id in the path, not the body', () => {
+    const def = tool('update_flow');
+    const input = def.inputSchema.parse({
+      flowId: 'f1',
+      revision: 'abc',
+      trigger: { type: 'keyword', keywords: ['hi'], matchType: 'equals' },
+      stepUpdates: [{ stepId: 'm1', set: { content: 'Hello' } }],
+      allowLiveEdit: true,
+    });
+    expect(def.call(input)).toEqual({
+      method: 'PATCH',
+      path: '/flows/f1',
+      body: {
+        revision: 'abc',
+        trigger: { type: 'keyword', keywords: ['hi'], matchType: 'equals' },
+        stepUpdates: [{ stepId: 'm1', set: { content: 'Hello' } }],
+        allowLiveEdit: true,
+      },
+    });
+  });
+
+  it('update_flow needs a revision and a known trigger type', () => {
+    const def = tool('update_flow');
+    expect(def.inputSchema.safeParse({ flowId: 'f1', name: 'x' }).success).toBe(false);
+    expect(def.inputSchema.safeParse({ flowId: 'f1', revision: 'r', trigger: { type: 'teleport' } }).success).toBe(false);
+  });
+
+  it('create / validate / duplicate / active / restore / delete build the API calls', () => {
+    expect(tool('create_flow').call(tool('create_flow').inputSchema.parse({ name: 'N', trigger: { type: 'firstMessage' } }))).toEqual({
+      method: 'POST', path: '/flows', body: { name: 'N', trigger: { type: 'firstMessage' } },
+    });
+    expect(tool('validate_flow').call(tool('validate_flow').inputSchema.parse({ flowId: 'f1', stepUpdates: [] }))).toEqual({
+      method: 'POST', path: '/flows/validate', body: { flowId: 'f1', stepUpdates: [] },
+    });
+    expect(tool('duplicate_flow').call({ flowId: 'f1' })).toEqual({ method: 'POST', path: '/flows/f1/duplicate', body: {} });
+    expect(tool('duplicate_flow').call({ flowId: 'f1', name: 'Copy' })).toEqual({ method: 'POST', path: '/flows/f1/duplicate', body: { name: 'Copy' } });
+    expect(tool('set_flow_active').call({ flowId: 'copy', active: true, replaceFlowId: 'orig' })).toEqual({
+      method: 'POST', path: '/flows/copy/active', body: { active: true, replaceFlowId: 'orig' },
+    });
+    expect(tool('restore_flow_version').call({ flowId: 'f1', versionId: 'v1', revision: 'r' })).toEqual({
+      method: 'POST', path: '/flows/f1/versions/v1/restore', body: { revision: 'r' },
+    });
+    expect(tool('delete_flow').call({ flowId: 'f1' })).toEqual({ method: 'DELETE', path: '/flows/f1' });
+  });
+
+  it('the live-flow rule is in update_flow\'s description, where an agent reads it', () => {
+    expect(tool('update_flow').description).toContain('allowLiveEdit');
+    expect(tool('update_flow').description).toContain('Tell your user');
   });
 });
